@@ -1,0 +1,151 @@
+import unittest
+from dataclasses import replace
+
+from furi_flight.mission import Config, Mission, Phase, Telemetry
+
+
+GROUND = Telemetry(True, "STABILIZE", False, True, (9.0, -3.0, 0.4))
+GUIDED = replace(GROUND, mode="GUIDED")
+ARMED = replace(GUIDED, armed=True)
+HOVER = replace(ARMED, ground=False, position=(9.0, -3.0, 2.4))
+
+
+class MissionTests(unittest.TestCase):
+    def setUp(self):
+        self.config = Config(2.0, (0.0, 0.0, 2.0), 3.5, 3.5, 0.35, 0.25,
+                             2.0, 6.0, 25.0, 25.0, 45.0)
+        self.mission = Mission(self.config)
+
+    def takeoff(self):
+        m = self.mission
+        self.assertIsNone(m.start(0.0, GROUND))
+        self.assertEqual(m.step(0.1, GROUND), ("guided", None))
+        m.ack = True
+        self.assertIsNone(m.step(0.5, GROUND))
+        self.assertEqual(m.phase, Phase.GUIDED)
+        self.assertIsNone(m.step(1.0, GUIDED))
+        self.assertEqual(m.step(1.1, GUIDED), ("arm", None))
+        self.assertIsNone(m.step(1.9, ARMED))
+        self.assertEqual(m.phase, Phase.ARM)
+        m.ack = True
+        self.assertIsNone(m.step(2.0, ARMED))
+        self.assertEqual(m.step(2.1, ARMED), ("takeoff", None))
+
+    def track(self):
+        self.takeoff()
+        self.assertIsNone(self.mission.step(4.0, HOVER))
+        self.assertEqual(self.mission.phase, Phase.TAKEOFF)
+        self.mission.ack = True
+        self.assertIsNone(self.mission.step(4.1, HOVER))
+        self.assertIsNone(self.mission.step(6.2, HOVER))
+        self.assertEqual(self.mission.phase, Phase.TRACK)
+
+    def test_vertical_cycle_requires_ground_and_disarm(self):
+        self.track()
+        m = self.mission
+        self.assertEqual(m.step(6.3, HOVER), ("setpoint", (9.0, -3.0, 2.4)))
+        self.assertIsNone(m.step(8.4, HOVER))
+        self.assertEqual(m.step(8.5, HOVER), ("land", None))
+        land = replace(HOVER, mode="LAND")
+        self.assertIsNone(m.step(9.0, land))
+        self.assertIsNone(m.step(12.0, replace(land, ground=True)))
+        self.assertEqual(m.phase, Phase.LAND)
+        self.assertIsNone(m.step(12.1, replace(land, ground=True, armed=False)))
+        self.assertEqual(m.phase, Phase.COMPLETE)
+        self.assertIsNotNone(m.start(13.0, GROUND))
+
+    def test_out_and_back_resets_dwell_after_leaving_tolerance(self):
+        self.mission = Mission(replace(self.config, waypoints=(2.0, 2.0, 2.0, 0.0, 0.0, 2.0)))
+        self.track()
+        m = self.mission
+        diagonal_target = (11.0, -1.0, 2.4)
+        diagonal = replace(HOVER, position=diagonal_target)
+        self.assertEqual(m.step(6.3, HOVER), ("setpoint", diagonal_target))
+        self.assertEqual(m.step(7.0, diagonal), ("setpoint", diagonal_target))
+        m.step(8.0, HOVER)
+        m.step(8.1, diagonal)
+        self.assertEqual(m.step(9.2, diagonal), ("setpoint", diagonal_target))
+        self.assertEqual(m.step(10.2, diagonal), ("setpoint", (9.0, -3.0, 2.4)))
+
+    def test_refuses_to_start_with_missing_or_incompatible_telemetry(self):
+        for obs in (
+            replace(GROUND, link=False), replace(GROUND, ground=None),
+            replace(GROUND, position=None), replace(GROUND, armed=True),
+            replace(GROUND, critical=True),
+        ):
+            self.assertIsNotNone(self.mission.start(0.0, obs))
+            self.assertEqual(self.mission.phase, Phase.IDLE)
+
+    def test_ack_timeout_without_link_never_reacquires_control(self):
+        self.takeoff()
+        m = self.mission
+        self.assertIsNone(m.step(3.0, replace(ARMED, link=False)))
+        self.assertEqual(m.phase, Phase.FAILED)
+        self.assertIsNone(m.step(4.0, HOVER))
+
+    def test_operator_mode_change_respected(self):
+        self.track()
+        m = self.mission
+        self.assertIsNone(m.step(6.3, replace(HOVER, mode="LOITER")))
+        self.assertEqual(m.phase, Phase.FAILED)
+        self.assertIsNone(m.step(7.0, HOVER))
+
+    def test_stale_pose_aborts_to_single_land_command(self):
+        self.track()
+        m = self.mission
+        stale = replace(HOVER, position=None)
+        self.assertIsNone(m.step(6.3, stale))
+        self.assertEqual(m.step(6.4, stale), ("land", None))
+        self.assertIsNone(m.step(6.5, stale))
+        self.assertEqual(m.phase, Phase.ABORT)
+
+    def test_flight_envelope_stops_waypoint_output(self):
+        self.track()
+        m = self.mission
+        outside = replace(HOVER, position=(15.0, -3.0, 2.4))
+        self.assertIsNone(m.step(6.3, outside))
+        self.assertEqual(m.phase, Phase.ABORT)
+        self.assertEqual(m.step(6.4, outside), ("land", None))
+
+    def test_pending_arm_is_monitored_after_abort(self):
+        m = self.mission
+        self.assertIsNone(m.start(0.0, GUIDED))
+        m.step(0.1, GUIDED)
+        self.assertEqual(m.step(0.2, GUIDED), ("arm", None))
+        self.assertTrue(m.abort(0.3, "user"))
+        self.assertIsNone(m.step(0.4, GUIDED))
+        self.assertEqual(m.step(0.5, ARMED), ("land", None))
+        self.assertIsNone(m.step(2.0, replace(GUIDED, mode="LAND")))
+        self.assertEqual(m.phase, Phase.FAILED)
+
+    def test_rejected_takeoff_requests_land(self):
+        self.takeoff()
+        m = self.mission
+        m.ack = False
+        self.assertIsNone(m.step(2.2, ARMED))
+        self.assertEqual(m.step(2.3, ARMED), ("land", None))
+
+    def test_rejected_or_unconfirmed_land_reports_failure(self):
+        for rejected in (False, True):
+            with self.subTest(rejected=rejected):
+                self.mission = Mission(self.config)
+                self.track()
+                m = self.mission
+                m.abort(6.3, "user")
+                self.assertEqual(m.step(6.4, HOVER), ("land", None))
+                m.ack = not rejected
+                self.assertIsNone(m.step(6.5 if rejected else 13.0, HOVER))
+                self.assertEqual(m.phase, Phase.FAILED)
+
+    def test_invalid_configurations_raise(self):
+        for kwargs in (
+            {"waypoints": (1.0, 2.0)}, {"waypoints": (4.0, 0.0, 2.0)},
+            {"waypoints": (0.0, 0.0, 0.1)}, {"takeoff_m": float("nan")},
+            {"land_s": 6.0},
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                replace(self.config, **kwargs)
+
+
+if __name__ == "__main__":
+    unittest.main()
