@@ -1,0 +1,19 @@
+/**/furi_takeoff_landing:
+  ros__parameters:
+    commands_enabled: false
+    mavros_prefix: /mavros
+    pose_frame: map
+    rate_hz: 10.0
+    takeoff_height_m: 2.0
+    waypoints_enu_m: [0.0, 0.0, 2.0]
+    flight_radius_m: 3.5
+    flight_ceiling_m: 3.5
+    xy_tolerance_m: 0.35
+    z_tolerance_m: 0.25
+    dwell_s: 2.0
+    pose_timeout_s: 0.75
+    state_timeout_s: 3.5
+    command_timeout_s: 6.0
+    climb_timeout_s: 25.0
+    waypoint_timeout_s: 25.0
+    land_timeout_s: 45.0
