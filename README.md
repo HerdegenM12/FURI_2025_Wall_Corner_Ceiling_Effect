@@ -1,4 +1,4 @@
-# ASU RISE Lab FURI takeoff and landing
+# ASU RISE Takeoff Landing
 
 Matthew Herdegen · Spring 2025
 
