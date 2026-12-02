@@ -1,12 +1,29 @@
-# ASU RISE Takeoff Landing
+# ASU RISE Lab FURI — UAV Flight Stability and Rotor-Force Analysis
 
-Matthew Herdegen · Spring 2025
+**Matthew Herdegen · Arizona State University · Spring 2025**
 
-A ROS 2 node for a repeatable ArduCopter takeoff, hover, waypoint and landing sequence. The package targets Ubuntu 22.04, ROS 2 Humble, MAVROS for ROS 2, and ArduPilot SITL with Gazebo Harmonic. The quick start uses the upstream Iris quadcopter so a new user can reproduce the sequence without the original lab vehicle or motion-capture system.
+## Project Overview
 
-## 1. Install and build
+This project investigates how flying near a surface affects quadcopter rotor loading and flight stability. The original research question was how large a surface below a multirotor needs to be before it produces ground effect comparable to that of a much larger surface. The simulation study also considered flight near walls, ceilings, and corners, where the vehicle can experience aerodynamic interactions from more than one surface.
 
-Install [ROS 2 Humble](https://docs.ros.org/en/humble/Installation/Ubuntu-Install-Debs.html), then follow the [ArduPilot SITL and Gazebo setup](https://ardupilot.org/dev/docs/sitl-with-gazebo.html) for Harmonic. Complete the plugin build and configure its Gazebo resource and plugin paths. In a Bash terminal:
+The project uses a repeatable flight sequence to compare vehicle response across test conditions. Gazebo Harmonic provides the simulated environment, ArduCopter controls the vehicle, and a ROS 2 node sends mission commands and reads vehicle telemetry through MAVROS. MATLAB processes the recorded flight data to estimate rotor forces and evaluate how well the vehicle holds its attitude, altitude, and commanded position.
+
+## ROS 2 Flight Node
+
+The `furi_flight` package runs a takeoff, hover, waypoint, and landing sequence after an explicit start request. The node checks vehicle telemetry, confirms `GUIDED` mode and arming, and verifies the climb before it starts waypoint tracking. It advances only after the aircraft stays within the configured position tolerances for the required dwell time. ArduCopter handles descent in `LAND` mode, and the node reports completion after confirming touchdown and disarm from telemetry.
+
+| Profile | Flight sequence | What it exercises |
+| --- | --- | --- |
+| `vertical.yaml` | Climb to 2 m, hover over the launch point, and land. | Takeoff altitude, hover stability, and landing confirmation. |
+| `out_and_back.yaml` | Climb to 2 m, fly 2 m east and 2 m north, return over the launch point, and land. | Waypoint acquisition, tracking, and return to the launch area. |
+
+The YAML profiles define the flight path, position tolerances, dwell time, and timeouts. Waypoints use east, north, and up offsets in metres from the launch position. Both profiles ship with flight commands disabled.
+
+## Install and Run in Simulation
+
+The reference setup uses **Ubuntu 22.04, ROS 2 Humble, MAVROS, ArduCopter SITL, and Gazebo Harmonic**. Install [ROS 2 Humble](https://docs.ros.org/en/humble/Installation/Ubuntu-Install-Debs.html) and follow the [ArduPilot Gazebo setup](https://ardupilot.org/dev/docs/sitl-with-gazebo.html) to build the plugin and configure its resource paths.
+
+### 1. Build the ROS 2 package
 
 ```bash
 source /opt/ros/humble/setup.bash
@@ -20,98 +37,105 @@ colcon build --symlink-install --packages-select furi_flight
 source install/setup.bash
 ```
 
-## 2. Run the SITL baseline
+### 2. Start Gazebo, ArduCopter, and MAVROS
 
-**Gazebo terminal**
+Run Gazebo and SITL in separate terminals.
 
 ```bash
+# Gazebo terminal
 gz sim -v4 -r iris_runway.sdf
-```
 
-**ArduPilot terminal**. Run from the ArduPilot checkout or put its `Tools/autotest` directory on your PATH first.
-
-```bash
+# ArduPilot terminal
 sim_vehicle.py -v ArduCopter -f gazebo-iris --model JSON --console
 ```
 
-At the MAVProxy prompt, enter `output add 127.0.0.1:14557` to forward MAVLink to MAVROS. Leave any other clients in a monitoring role for this run. Wait for the estimator to become ready to arm.
-
-**MAVROS terminal**
+At the MAVProxy prompt, enter `output add 127.0.0.1:14557` to forward MAVLink traffic to MAVROS. In a third terminal, start the bridge.
 
 ```bash
 source /opt/ros/humble/setup.bash
 ros2 launch mavros apm.launch fcu_url:=udp://127.0.0.1:14557@
 ```
 
-**ROS 2 terminal**. Source both setups in each new ROS 2 terminal. The following should show a connected, disarmed vehicle, a regular local pose stream, and landed state `1` (on ground).
+Before starting a mission, check that `/mavros/state` reports a connected and disarmed vehicle, `/mavros/local_position/pose` is streaming, and `/mavros/extended_state` reports landed state `1` for on the ground.
+
+### 3. Launch and start the vertical mission
 
 ```bash
 source /opt/ros/humble/setup.bash
 source ~/furi_ws/install/setup.bash
-ros2 topic echo /mavros/state --once
-ros2 topic hz /mavros/local_position/pose
-ros2 topic echo /mavros/extended_state --once
-```
 
-The `hz` command runs until Ctrl+C. If a stream is missing, verify the MAVROS endpoint and the autopilot's message rates. A setup using `/mavros/set_message_interval` can request message 245 (`EXTENDED_SYS_STATE`) at 2 Hz and message 32 (`LOCAL_POSITION_NED`) at 10 Hz:
-
-```bash
-ros2 service call /mavros/set_message_interval mavros_msgs/srv/MessageInterval "{message_id: 245, message_rate: 2.0}"
-ros2 service call /mavros/set_message_interval mavros_msgs/srv/MessageInterval "{message_id: 32, message_rate: 10.0}"
-```
-
-**Mission terminal**. The supplied profiles start in monitor-only mode by default. The explicit override enables commands for the SITL run. Launching the node still requires a separate start request.
-
-```bash
-source /opt/ros/humble/setup.bash
-source ~/furi_ws/install/setup.bash
 furi_share="$(ros2 pkg prefix --share furi_flight)"
 ros2 run furi_flight takeoff_landing --ros-args \
-  --params-file "$furi_share/config/vertical.yaml" -p commands_enabled:=true
+  --params-file "$furi_share/config/vertical.yaml" \
+  -p commands_enabled:=true
 ```
 
-**Operator terminal**. With the ROS setups sourced, start the mission:
+In a separate ROS 2 terminal, start the mission and monitor its status.
 
 ```bash
 ros2 service call /furi_takeoff_landing/start std_srvs/srv/Trigger "{}"
 ros2 topic echo /furi_takeoff_landing/status --qos-durability transient_local
 ```
 
-Expect `GUIDED → ARM → TAKEOFF → TRACK → LAND → COMPLETE`. The first profile climbs to 2 m above launch, holds over the pad and lands. Restart the node for each run. After the vertical profile completes in SITL, switch the params file to `out_and_back.yaml` to reproduce the original 2 m east, 2 m north leg and return to the pad before landing.
+The expected sequence is `GUIDED → ARM → TAKEOFF → TRACK → LAND → COMPLETE`. Restart the node between missions. Once the vertical run completes, repeat with `out_and_back.yaml`.
 
-To abort an active mission, call:
+To request an abort during an active mission, call:
 
 ```bash
 ros2 service call /furi_takeoff_landing/abort std_srvs/srv/Trigger "{}"
 ```
 
-## Coordinate frame and mission settings
+## MATLAB Flight Data Analysis
 
-| Setting | How it works |
+The MATLAB script, `rise_flight_analysis.m`, takes a CSV flight log and calculates rotor forces, attitude stability metrics, and tracking performance. Export the telemetry with a common time base before running the script. The ROS 2 flight node handles the mission and publishes its status. Preparing the CSV is a separate step.
+
+### Required and optional data
+
+| Analysis | CSV columns |
 | --- | --- |
-| `mavros_prefix` and `pose_frame` | Defaults are `/mavros` and `map`. Use the bridge's local ENU pose and adjust the settings for its namespace and frame label. A label change alone cannot transform coordinates. Keep the MAVROS position-setpoint plugin in `LOCAL_NED` so the bridge converts ROS ENU to MAVLink NED. |
-| `takeoff_height_m` | ArduCopter interprets the takeoff command as altitude above its home. The climb check assumes home altitude and the launch pad altitude coincide. |
-| `waypoints_enu_m` | Flat list of `[east, north, up]` offsets in metres from the pose captured just before arming. Include a final waypoint over the desired landing area. The last waypoint always hands off to LAND. |
-| `xy_tolerance_m`, `z_tolerance_m`, `dwell_s` | Both position tolerances must hold continuously through the configured dwell to advance. Leaving either tolerance resets the dwell. |
-| `flight_radius_m` and `flight_ceiling_m` | Validate commanded points and monitor measured local position during climb and tracking. These limits depend on valid local telemetry and complement the autopilot's own fence. |
-| `pose_timeout_s`, `state_timeout_s` | Receipt-age limits for local pose, heartbeat and landed state. Timing uses a steady clock. Pausing Gazebo mid-mission can trip these limits. |
+| Rotor RPM and thrust estimates | `time_s`, `rpm1`, `rpm2`, `rpm3`, `rpm4` |
+| Position and phase classification | `x`, `y`, `z`, `vx`, `vy`, `vz` |
+| Attitude and angular motion | `roll`, `pitch`, `yaw` or `qx`, `qy`, `qz`, `qw`. Add `p`, `q`, `r` for body-rate RMS. |
+| Waypoint tracking | `x_cmd`, `y_cmd`, `z_cmd` in the same frame as the measured position |
+| Independent force comparison, when available | `Fx_ext`, `Fy_ext`, `Fz_ext` |
 
-## Control authority and verification
+Before running the analysis, set the aircraft mass, rotor thrust coefficient, and arm length in the MATLAB configuration. Verify the motor numbering against the simulated vehicle before interpreting individual rotor loads or estimated moments.
 
-The mission uses MAVROS `CommandTOL` for takeoff, `PoseStamped` on `setpoint_position/local` for waypoint tracking, and ArduCopter `LAND` for descent. It checks observed mode and arm state before climb, requires a takeoff acknowledgement and altitude dwell before tracking, and confirms LAND, ground contact and disarm from telemetry. The node never issues a disarm command.
-
-An abort during controlled flight stops waypoint output and requests LAND at the current location if the vehicle is still armed in GUIDED with a fresh heartbeat. A missing heartbeat, critical autopilot status or external mode change ends the mission and leaves control with ArduCopter and the operator. Stopping the process cannot issue or confirm LAND. Keep ArduCopter pre-arm checks and failsafes enabled. Use a clear landing area throughout the route, including under locations where an abort could occur.
-
-To adapt this to motion capture or physical hardware, first verify the estimator's local ENU reference from MAVROS, the active vehicle/system ID, the autopilot home, and the operator's mode override. Repeat the vertical, abort and takeover cases in SITL before any powered flight. The controller does not model aerodynamic interactions or avoid obstacles. The original lab world and flight-controller parameter export are separate from this package.
-
-Run the transport-independent tests from the extracted package directory:
-
-```bash
-python3 -m unittest discover -s tests -v
+```matlab
+results = rise_flight_analysis("data/flight_data.csv");
 ```
 
-The mission-logic tests pass. A live ROS 2/MAVROS/Gazebo flight and physical hardware validation are pending. Before public redistribution, replace the example maintainer email and add the project license chosen by the owner or lab.
+### From rotor RPM to estimated thrust
 
-- [MAVROS install and connection options](https://github.com/mavlink/mavros/tree/ros2)
-- [ArduCopter GUIDED commands](https://ardupilot.org/dev/docs/copter-commands-in-guided-mode.html)
-- [ArduCopter LAND mode](https://ardupilot.org/copter/docs/land-mode.html)
+The script converts each rotor speed from RPM to rad/s and estimates its thrust using a quadratic model. It then sums the rotor estimates and uses roll and pitch to estimate the vertical component.
+
+```text
+omega_i = RPM_i * 2*pi/60
+T_i = kT * omega_i^2
+T_total = sum(T_i)
+T_vertical = T_total * cos(roll) * cos(pitch)
+Fz_net = T_vertical - m*g
+az_est = Fz_net / m
+```
+
+Use a thrust coefficient from the simulated propulsion model or fit `kT` to several RPM and thrust measurements. A fixed `kT` provides a baseline force estimate. Changes in airflow near a surface can alter how much thrust the rotor produces at a given RPM, so the RPM model alone cannot quantify the aerodynamic force caused by the surface. An independent simulation force estimate can provide a comparison when available.
+
+### Stability, tracking, and test comparisons
+
+The analysis reports roll and pitch RMS, attitude variation, angular-rate RMS, and dominant frequencies in roll and pitch. It also estimates roll and pitch moments from individual rotor thrust and geometry. Motor RPM spread helps show when the controller is loading one rotor more than another. With commanded positions in the CSV, the script can quantify waypoint tracking error.
+
+When altitude and velocity are available, the script classifies samples as `Ground`, `Climb`, `Hover`, `Transit`, or `Descent`. For near-surface comparisons, use `cfg.windows_s` and `cfg.windowNames` to select equivalent segments of each run. For example, compare equal-duration hover windows in free flight, near the ground, near a wall, and in a corner. Keep the vehicle configuration, controller gains, and sampling rate consistent across runs.
+
+| Research comparison | Useful MATLAB outputs |
+| --- | --- |
+| Free hover vs. near-ground hover | Mean rotor RPM, estimated thrust, vertical position variation, and altitude tracking error. |
+| Free hover vs. near-wall hover | Wall-side versus opposite-side RPM, estimated roll moment, lateral tracking error, and roll-rate RMS. |
+| Single surface vs. corner | Motor RPM spread, roll and pitch RMS, tracking error, and dominant oscillation frequencies. |
+
+The analysis writes summaries and plots to `rise_analysis_results/`. Depending on the CSV inputs, these include `flight_summary.csv`, `window_metrics.csv`, `phase_metrics.csv`, and plots of the trajectory, rotor RPM, estimated thrust, attitude, tracking error, and estimated moments.
+
+## Package Scope and Verification
+
+The flight ZIP contains the ROS 2 node, two mission profiles, and unit tests. The MATLAB script, flight logs, and custom near-surface simulation environment are separate research assets. The standard Gazebo Iris setup above is the reference configuration for exercising the flight node.
+
+All 11 mission-logic tests passed, including waypoint dwell, stale telemetry, operator mode changes, and touchdown confirmation. End-to-end ROS 2, MAVROS, and Gazebo testing and physical flight validation are pending.
